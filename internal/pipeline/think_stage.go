@@ -131,6 +131,20 @@ func (s *ThinkStage) Execute(ctx context.Context, state *RunState) error {
 	}
 
 	if isEmptyLengthResponse(resp) {
+		// Reasoning models can spend the entire max_tokens on thinking and emit no
+		// content. Compaction does not help (the prompt is not the problem), so
+		// retry once with a larger output budget before falling back to compaction.
+		if raised, ok := raisedMaxTokens(resp, s.effectiveMaxTokens(state)); ok && state.Think.MaxTokensOverride == 0 {
+			slog.Warn("think.empty_length_thinking_exhausted",
+				"run_id", state.RunID,
+				"max_tokens", s.effectiveMaxTokens(state),
+				"raised_max_tokens", raised,
+				"thinking_tokens", resp.Usage.ThinkingTokens,
+			)
+			state.Think.MaxTokensOverride = raised
+			state.Think.LastResponse = nil
+			return nil // Retry this iteration with the larger budget.
+		}
 		if state.Think.OverflowRetries > 0 {
 			return fmt.Errorf("llm response truncated before content after compaction")
 		}
@@ -282,6 +296,20 @@ func (s *ThinkStage) tryEmergencyCompaction(ctx context.Context, state *RunState
 		"compacted_msgs", len(compacted),
 	)
 	return true
+}
+
+// maxRaisedMaxTokens caps the automatic max_tokens increase.
+const maxRaisedMaxTokens = 32768
+
+// raisedMaxTokens returns a larger max_tokens when the empty length response was
+// caused by thinking consuming (>=90% of) the output budget. ok is false when
+// thinking is not the cause (e.g. oversized prompt) or the budget cannot grow.
+func raisedMaxTokens(resp *providers.ChatResponse, current int) (int, bool) {
+	if resp == nil || resp.Usage == nil || current <= 0 || resp.Usage.ThinkingTokens*10 < current*9 {
+		return 0, false
+	}
+	raised := min(current*2, maxRaisedMaxTokens)
+	return raised, raised > current
 }
 
 func isEmptyLengthResponse(resp *providers.ChatResponse) bool {

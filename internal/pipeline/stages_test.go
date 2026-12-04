@@ -602,6 +602,52 @@ func TestThinkStage_EmptyLengthResponse_TriggersCompaction(t *testing.T) {
 	}
 }
 
+func TestThinkStage_EmptyLengthResponse_ThinkingExhausted_RaisesMaxTokens(t *testing.T) {
+	t.Parallel()
+	var gotMax []int
+
+	deps := &PipelineDeps{
+		Config: PipelineConfig{MaxIterations: 10, MaxTokens: 8000},
+		CallLLM: func(_ context.Context, _ *RunState, req providers.ChatRequest) (*providers.ChatResponse, error) {
+			gotMax = append(gotMax, req.Options[providers.OptMaxTokens].(int))
+			if len(gotMax) > 1 {
+				return &providers.ChatResponse{Content: "ok", FinishReason: "stop"}, nil
+			}
+			return &providers.ChatResponse{
+				FinishReason: "length",
+				Usage:        &providers.Usage{PromptTokens: 18759, CompletionTokens: 8000, ThinkingTokens: 8000},
+			}, nil
+		},
+		CompactMessages: func(_ context.Context, _ []providers.Message, _ string) ([]providers.Message, error) {
+			t.Error("compaction must not run when thinking exhausted max_tokens")
+			return nil, nil
+		},
+	}
+
+	stage := NewThinkStage(deps)
+	state := defaultState()
+
+	if err := stage.Execute(context.Background(), state); err != nil {
+		t.Fatalf("Execute() error: %v", err)
+	}
+	if state.Think.MaxTokensOverride != 16000 {
+		t.Fatalf("MaxTokensOverride = %d, want 16000", state.Think.MaxTokensOverride)
+	}
+	if state.Think.LastResponse != nil {
+		t.Fatal("LastResponse should stay nil")
+	}
+	if stage.Result() != Continue {
+		t.Errorf("Result() = %v, want Continue", stage.Result())
+	}
+
+	// Next iteration sends the raised budget.
+	stage = NewThinkStage(deps)
+	_ = stage.Execute(context.Background(), state)
+	if len(gotMax) != 2 || gotMax[0] != 8000 || gotMax[1] != 16000 {
+		t.Fatalf("max_tokens per call = %v, want [8000 16000]", gotMax)
+	}
+}
+
 func TestThinkStage_EmptyLengthResponse_FailsAfterOneRetry(t *testing.T) {
 	t.Parallel()
 

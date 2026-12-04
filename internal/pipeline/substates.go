@@ -42,6 +42,11 @@ type ThinkState struct {
 	EmptyReplyRetries int  // consecutive empty final-reply nudges (max maxEmptyReplyRetries)
 	StreamingActive   bool // true during active stream
 
+	// MaxTokensOverride raises the output budget for the rest of the run after a
+	// reasoning model spent the whole max_tokens on thinking and returned no
+	// content (finish_reason=length). 0 = use Config.MaxTokens.
+	MaxTokensOverride int
+
 	// Tools is populated by ContextStage (iteration=0) for overhead calculation.
 	// It holds the best-effort tool list at run start and is used exclusively by
 	// the overhead counter in ContextStage. ThinkStage does NOT consume this field —

@@ -34,9 +34,18 @@ func effectiveMaxRequestShare(cfg *config.CompactionConfig) float64 {
 	return defaultMaxRequestShare
 }
 
+// effectiveMaxTokens returns the output token budget for this run, honoring a
+// raise applied after a thinking-exhausted empty response.
+func (s *ThinkStage) effectiveMaxTokens(state *RunState) int {
+	if state.Think.MaxTokensOverride > s.deps.Config.MaxTokens {
+		return state.Think.MaxTokensOverride
+	}
+	return s.deps.Config.MaxTokens
+}
+
 func (s *ThinkStage) buildChatRequest(state *RunState, toolDefs []providers.ToolDefinition) providers.ChatRequest {
 	options := map[string]any{
-		providers.OptMaxTokens: s.deps.Config.MaxTokens,
+		providers.OptMaxTokens: s.effectiveMaxTokens(state),
 	}
 	return providers.ChatRequest{
 		Messages: state.Messages.All(),
@@ -59,7 +68,7 @@ func (s *ThinkStage) finalRequestEstimate(state *RunState, req providers.ChatReq
 	if err != nil {
 		return FinalRequestEstimate{}, err
 	}
-	outputReserve := s.deps.Config.MaxTokens
+	outputReserve := s.effectiveMaxTokens(state)
 	if outputReserve < 0 {
 		outputReserve = 0
 	}

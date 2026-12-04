@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"time"
 )
 
 func (p *OpenAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
@@ -60,10 +61,59 @@ func (p *OpenAIProvider) chatRequestFn(ctx context.Context, body map[string]any,
 }
 
 func (p *OpenAIProvider) ChatStream(ctx context.Context, req ChatRequest, onChunk func(StreamChunk)) (*ChatResponse, error) {
+	cfg := p.retryConfig
+	if cfg.Attempts <= 0 {
+		cfg.Attempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= cfg.Attempts; attempt++ {
+		result, emitted, err := p.chatStreamOnce(ctx, req, onChunk)
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+
+		// Mid-stream failures (e.g. connection reset by peer) are transient, but
+		// once any output escaped to the caller a replay would duplicate streamed
+		// text/thinking/tool calls. Only retry when nothing was emitted.
+		if emitted || !IsRetryableError(err) || attempt == cfg.Attempts {
+			return result, err
+		}
+
+		slog.Warn("openai_stream: retrying after stream failure",
+			"provider", p.name, "attempt", attempt, "maxAttempts", cfg.Attempts, "error", err)
+		delay := computeDelay(cfg, attempt, err)
+		if hook := retryHookFromContext(ctx); hook != nil {
+			hook(attempt, cfg.Attempts, err)
+		}
+		select {
+		case <-ctx.Done():
+			return result, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return nil, lastErr
+}
+
+// chatStreamOnce performs a single streaming attempt. The bool reports whether
+// any user-visible output (content, thinking, images, tool calls) was produced,
+// in which case the caller must not replay the request.
+func (p *OpenAIProvider) chatStreamOnce(ctx context.Context, req ChatRequest, onChunk func(StreamChunk)) (*ChatResponse, bool, error) {
 	model := p.resolveModel(req.Model)
 	// stripThinking suppresses user-visible reasoning while leaving
 	// Usage.ThinkingTokens untouched (the usage chunk below still records it).
 	stripThinking, _ := req.Options[OptStripThinking].(bool)
+	emitted := false
+	if onChunk != nil {
+		inner := onChunk
+		onChunk = func(chunk StreamChunk) {
+			if chunk.Content != "" || chunk.Thinking != "" || len(chunk.Images) > 0 {
+				emitted = true
+			}
+			inner(chunk)
+		}
+	}
 	body := p.buildRequestBody(model, req, true)
 	body = ApplyMiddlewares(body, p.middlewares, p.middlewareConfig(model, req))
 
@@ -82,7 +132,7 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, req ChatRequest, onChun
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Wrap respBody so ctx cancellation OR a mid-stream stall closes the socket,
 	// unblocking the SSE read. Without the idle timeout, a provider that returns
@@ -197,14 +247,14 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, req ChatRequest, onChun
 	// Check for scanner errors (timeout, connection reset, etc.)
 	if err := sse.Err(); err != nil {
 		if cb.IdleTimedOut() {
-			return result, fmt.Errorf("%s: stream stalled (no data for %s): timeout", p.name, StreamIdleTimeout())
+			return result, emitted || len(result.Content) > 0 || len(result.Thinking) > 0, fmt.Errorf("%s: stream stalled (no data for %s): timeout", p.name, StreamIdleTimeout())
 		}
-		return result, fmt.Errorf("%s: stream read error: %w", p.name, err)
+		return result, emitted || len(result.Content) > 0 || len(result.Thinking) > 0, fmt.Errorf("%s: stream read error: %w", p.name, err)
 	}
 	// A clean scanner end that was actually caused by the idle watchdog closing
 	// the socket mid-stream must not be mistaken for a complete response.
 	if cb.IdleTimedOut() {
-		return result, fmt.Errorf("%s: stream stalled (no data for %s): timeout", p.name, StreamIdleTimeout())
+		return result, emitted || len(result.Content) > 0 || len(result.Thinking) > 0, fmt.Errorf("%s: stream stalled (no data for %s): timeout", p.name, StreamIdleTimeout())
 	}
 
 	// Parse accumulated tool call arguments.
@@ -240,7 +290,7 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, req ChatRequest, onChun
 		onChunk(StreamChunk{Done: true})
 	}
 
-	return result, nil
+	return result, true, nil
 }
 
 const maxToolCallIDLen = 40
